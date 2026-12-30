@@ -28,7 +28,8 @@ Die Angaben können falsch oder veraltet sein. Vor Ort gelten die Schilder und S
 ## Quellen und Lizenz
 
 - Wege: © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), Auszug von
-  [Geofabrik](https://download.geofabrik.de). Die Pakete stehen unter der
+  [Geofabrik](https://download.geofabrik.de), ersatzweise von
+  [OpenStreetMap Frankreich](https://download.openstreetmap.fr). Die Pakete stehen unter der
   [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
 - Höhen: [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), mit
   [diesen Quellen](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).
@@ -38,5 +39,5 @@ Die Angaben können falsch oder veraltet sein. Vor Ort gelten die Schilder und S
 ```bash
 python3 -m venv venv && venv/bin/pip install -r requirements.txt
 venv/bin/python -m pytest
-venv/bin/python baue.py --osm auszug.osm.pbf --grenzen grenzen --ziel pakete
+venv/bin/python baue.py --osm auszug.osm.pbf --ziel pakete
 ```

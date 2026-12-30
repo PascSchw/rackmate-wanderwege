@@ -1,6 +1,6 @@
 venv/
-osm/
-grenzen/
+*.osm.pbf
+karte.md5
 pakete/
 __pycache__/
 .pytest_cache/

@@ -1,5 +1,7 @@
 import math
 
+import pytest
+
 import baue
 import wege
 
@@ -58,9 +60,38 @@ def test_schwierigkeit():
     assert wege.schwierigkeit([({"highway": "path", "via_ferrata_scale": "1"}, 9)])[0] == 7
 
 
-def test_grenze_mit_loch():
-    g = baue.lies_grenze("x\n1\n 0 0\n 4 0\n 4 4\n 0 4\nEND\n!2\n 1 1\n 2 1\n 2 2\n 1 2\nEND\nEND\n")
-    assert g.area == 15
+def land(nr, iso, lat, lon, seite):
+    """Ein Quadrat als Bundesland, die Grenze in zwei Stücken."""
+    ecken = [(lat, lon), (lat, lon + seite), (lat + seite, lon + seite), (lat + seite, lon)]
+    punkte = "".join(f'<node id="{nr + i}" lat="{a}" lon="{b}" version="1"/>' for i, (a, b) in enumerate(ecken))
+    stueck = lambda w, ns: f'<way id="{w}" version="1">' + "".join(f'<nd ref="{nr + n}"/>' for n in ns) + "</way>"
+    glieder = f'<member type="way" ref="{nr}" role="outer"/><member type="way" ref="{nr + 1}" role="outer"/>'
+    return punkte, stueck(nr, [0, 1, 2]) + stueck(nr + 1, [2, 3, 0]), (
+        f'<relation id="{nr}" version="1">{glieder}<tag k="boundary" v="administrative"/>'
+        f'<tag k="admin_level" v="4"/><tag k="ISO3166-2" v="{iso}"/></relation>'
+    )
+
+
+def schreibe(datei, laender):
+    datei.write_text('<osm version="0.6">' + "".join("".join(t) for t in zip(*laender)) + "</osm>")
+    return str(datei)
+
+
+def test_grenzen_mit_berlin_in_brandenburg(tmp_path, monkeypatch):
+    monkeypatch.setattr(baue, "LAENDER", {"bb": ["DE-BB", "DE-BE"], "he": ["DE-HE"]})
+    datei = schreibe(tmp_path / "g.osm", [land(100, "DE-BB", 50, 8, 1), land(200, "DE-BE", 50.4, 8.4, 0.1), land(300, "DE-HE", 52, 8, 1)])
+    g = baue.lies_grenzen(datei)
+    assert round(g["bb"].area, 6) == 1 and g["bb"].contains(baue.shapely.Point(8.45, 50.45))
+    assert not g["bb"].intersects(g["he"])
+
+
+def test_unvollstaendige_grenze_bricht_ab(tmp_path, monkeypatch):
+    monkeypatch.setattr(baue, "LAENDER", {"he": ["DE-HE"]})
+    datei = schreibe(tmp_path / "g.osm", [land(300, "DE-HE", 52, 8, 1)])
+    text = (tmp_path / "g.osm").read_text().replace('<member type="way" ref="301" role="outer"/>', "")
+    (tmp_path / "g.osm").write_text(text)
+    with pytest.raises(SystemExit):
+        baue.lies_grenzen(datei)
 
 
 OSM = """<osm version="0.6">

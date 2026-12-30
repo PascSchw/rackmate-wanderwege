@@ -25,17 +25,20 @@ jobs:
           python3 -m venv venv
           venv/bin/pip install -q -r requirements.txt
           venv/bin/python -m pytest -q
-      - name: Karte und Grenzen laden
+      - name: Karte laden
         run: |
-          mkdir -p osm grenzen
-          hole() { curl -fsSL --retry 5 --retry-all-errors -C - -o "$1" "$2"; }
-          for land in $(venv/bin/python -c 'from laender import LAENDER; print(*LAENDER.values())'); do
-            hole "grenzen/$land.poly" "https://download.geofabrik.de/europe/germany/$land.poly"
-          done
-          hole osm/deutschland.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf
-          curl -fsSL --retry 5 https://download.geofabrik.de/europe/germany-latest.osm.pbf.md5 | awk '{print $1"  osm/deutschland.osm.pbf"}' | md5sum -c
+          hole() { curl -fsSL --connect-timeout 20 --retry 8 --retry-all-errors --retry-max-time 1200 "$@"; }
+          geofabrik=https://download.geofabrik.de/europe/germany-latest.osm.pbf
+          if hole -o karte.osm.pbf "$geofabrik" && hole -o karte.md5 "$geofabrik.md5" \
+            && echo "$(cut -d' ' -f1 karte.md5)  karte.osm.pbf" | md5sum -c; then
+            echo "Quelle: Geofabrik"
+          else
+            echo "::warning::Geofabrik ist nicht erreichbar, die Karte kommt von OpenStreetMap Frankreich."
+            hole -o karte.osm.pbf https://download.openstreetmap.fr/extracts/europe/germany-latest.osm.pbf
+          fi
+          ls -lh karte.osm.pbf
       - name: Pakete bauen
-        run: /usr/bin/time -v venv/bin/python baue.py --osm osm/deutschland.osm.pbf --grenzen grenzen --ziel pakete
+        run: /usr/bin/time -v venv/bin/python baue.py --osm karte.osm.pbf --ziel pakete
       - name: Veröffentlichen
         env:
           GH_TOKEN: ${{ github.token }}

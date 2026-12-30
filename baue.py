@@ -1,6 +1,6 @@
 """Baut aus einem OpenStreetMap-Auszug je Bundesland ein Paket mit Wanderwegen.
 
-    python baue.py --osm deutschland.osm.pbf --grenzen grenzen/ --ziel pakete/
+    python baue.py --osm deutschland.osm.pbf --ziel pakete/
 """
 
 import argparse
@@ -23,6 +23,7 @@ from PIL import Image
 import wege
 from laender import LAENDER
 
+KLEINSTES_LAND = 0.08  # Quadratgrad, Hamburg hat knapp 0,1
 KUERZESTER_M, LAENGSTER_M = 1000, 50000
 # Diese Teile gehören nicht zum eigentlichen Weg.
 NEBENWEGE = {"alternative", "alternate", "excursion", "approach", "connection", "link", "shortcut", "detour"}
@@ -60,23 +61,24 @@ def lies_punkte(datei, ids):
     }
 
 
-def lies_grenze(text):
-    """Liest das .poly-Format von Geofabrik."""
-    flaeche, ring, loch = shapely.Polygon(), None, False
-    for zeile in text.splitlines()[1:]:
-        z = zeile.strip()
-        if z == "END":
-            if ring is None:
-                break
-            teil = shapely.make_valid(shapely.Polygon(ring))
-            flaeche = flaeche.difference(teil) if loch else flaeche.union(teil)
-            ring = None
-        elif ring is None:
-            ring, loch = [], z.startswith("!")
-        elif z:
-            lon, lat = map(float, z.split())
-            ring.append((lon, lat))
-    return flaeche
+def lies_grenzen(datei):
+    """Setzt die Bundesländer aus ihren Grenzlinien in OpenStreetMap zusammen."""
+    teile = {iso: k for k, isos in LAENDER.items() for iso in isos}
+    linien = {k: [] for k in LAENDER}
+    for r in osmium.FileProcessor(datei, osmium.osm.RELATION).with_filter(TagFilter(("boundary", "administrative"))):
+        if r.tags.get("admin_level") == "4" and r.tags.get("ISO3166-2") in teile:
+            linien[teile[r.tags["ISO3166-2"]]] += [m.ref for m in r.members if m.type == "w"]
+    alle_wege = lies_wege(datei, {w for ids in linien.values() for w in ids})
+    punkte = lies_punkte(datei, {n for ns, _ in alle_wege.values() for n in ns})
+    ergebnis = {}
+    for k, ids in linien.items():
+        stuecke = [[punkte[n][::-1] for n in alle_wege[w][0] if n in punkte] for w in set(ids) if w in alle_wege]
+        flaechen = shapely.polygonize([shapely.LineString(s) for s in stuecke if len(s) > 1])
+        ergebnis[k] = shapely.union_all(shapely.get_parts(flaechen))
+        # Fehlt ein Stück der Grenze, bleiben höchstens Inseln übrig.
+        if ergebnis[k].area < KLEINSTES_LAND:
+            raise SystemExit(f"Grenze unvollständig: {k}")
+    return ergebnis
 
 
 def umriss(flaeche):
@@ -172,11 +174,10 @@ def baue_wege(datei, hoehen, zahlen):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--osm", required=True)
-    p.add_argument("--grenzen", required=True, type=pathlib.Path)
     p.add_argument("--ziel", required=True, type=pathlib.Path)
     a = p.parse_args()
     a.ziel.mkdir(parents=True, exist_ok=True)
-    grenzen = {k: lies_grenze((a.grenzen / f"{n}.poly").read_text()) for k, n in LAENDER.items()}
+    grenzen = lies_grenzen(a.osm)
     for g in grenzen.values():
         shapely.prepare(g)
     stand = osmium.io.Reader(a.osm).header().get("osmosis_replication_timestamp") or ""
