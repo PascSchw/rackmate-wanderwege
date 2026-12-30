@@ -1,0 +1,55 @@
+name: Wanderwege bauen
+
+on:
+  schedule:
+    - cron: "17 3 2 * *" # am 2. jeden Monats
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["*.py", "requirements.txt", "tests/**", ".github/workflows/pakete.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pakete
+
+jobs:
+  bauen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Vorbereiten und testen
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install -q -r requirements.txt
+          venv/bin/python -m pytest -q
+      - name: Karte und Grenzen laden
+        run: |
+          mkdir -p osm grenzen
+          hole() { curl -fsSL --retry 5 --retry-all-errors -C - -o "$1" "$2"; }
+          for land in $(venv/bin/python -c 'from laender import LAENDER; print(*LAENDER.values())'); do
+            hole "grenzen/$land.poly" "https://download.geofabrik.de/europe/germany/$land.poly"
+          done
+          hole osm/deutschland.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf
+          curl -fsSL --retry 5 https://download.geofabrik.de/europe/germany-latest.osm.pbf.md5 | awk '{print $1"  osm/deutschland.osm.pbf"}' | md5sum -c
+      - name: Pakete bauen
+        run: /usr/bin/time -v venv/bin/python baue.py --osm osm/deutschland.osm.pbf --grenzen grenzen --ziel pakete
+      - name: Veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view daten >/dev/null 2>&1 || gh release create daten --title "Wanderwege" \
+            --notes "Wird jeden Monat neu gebaut. Daten: © OpenStreetMap contributors, ODbL 1.0."
+          # Die Übersicht zuletzt: Sie nennt erst dann neue Pakete, wenn sie da sind.
+          gh release upload daten pakete/*.json.gz --clobber
+          gh release upload daten pakete/index.json --clobber
+      - name: Stand festhalten
+        # Ohne Änderungen im Projekt schaltet GitHub den monatlichen Lauf nach 60 Tagen ab.
+        run: |
+          cp pakete/index.json stand.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add stand.json
+          git diff --cached --quiet || { git commit -qm "Neuer Stand der Wanderwege" && git push; }

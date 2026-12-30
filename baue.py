@@ -1,0 +1,189 @@
+"""Baut aus einem OpenStreetMap-Auszug je Bundesland ein Paket mit Wanderwegen.
+
+    python baue.py --osm deutschland.osm.pbf --grenzen grenzen/ --ziel pakete/
+"""
+
+import argparse
+import datetime
+import gzip
+import io
+import json
+import pathlib
+import time
+import urllib.request
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import osmium
+import shapely
+from osmium.filter import IdFilter, TagFilter
+from PIL import Image
+
+import wege
+from laender import LAENDER
+
+KUERZESTER_M, LAENGSTER_M = 1000, 50000
+# Diese Teile gehören nicht zum eigentlichen Weg.
+NEBENWEGE = {"alternative", "alternate", "excursion", "approach", "connection", "link", "shortcut", "detour"}
+HOEHEN = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+
+
+def lies_routen(datei):
+    routen = {}
+    for r in osmium.FileProcessor(datei, osmium.osm.RELATION).with_filter(
+        TagFilter(("route", "hiking"), ("route", "foot"))
+    ):
+        t = r.tags
+        name = (t.get("name") or t.get("ref") or "").strip()
+        if t.get("type") != "route" or not name or t.get("state") in ("proposed", "disused"):
+            continue
+        ways = [m.ref for m in r.members if m.type == "w" and m.role not in NEBENWEGE]
+        if ways:
+            routen[r.id] = (name, ways)
+    return routen
+
+
+def lies_wege(datei, ids):
+    ergebnis = {}
+    for w in osmium.FileProcessor(datei, osmium.osm.WAY).with_filter(IdFilter(ids)):
+        tags = {k.k: k.v for k in w.tags if k.k in ("highway", "sac_scale") or k.k.startswith("via_ferrata_scale")}
+        ergebnis[w.id] = ([n.ref for n in w.nodes], tags)
+    return ergebnis
+
+
+def lies_punkte(datei, ids):
+    return {
+        n.id: (n.location.lat, n.location.lon)
+        for n in osmium.FileProcessor(datei, osmium.osm.NODE).with_filter(IdFilter(ids))
+        if n.location.valid()
+    }
+
+
+def lies_grenze(text):
+    """Liest das .poly-Format von Geofabrik."""
+    flaeche, ring, loch = shapely.Polygon(), None, False
+    for zeile in text.splitlines()[1:]:
+        z = zeile.strip()
+        if z == "END":
+            if ring is None:
+                break
+            teil = shapely.make_valid(shapely.Polygon(ring))
+            flaeche = flaeche.difference(teil) if loch else flaeche.union(teil)
+            ring = None
+        elif ring is None:
+            ring, loch = [], z.startswith("!")
+        elif z:
+            lon, lat = map(float, z.split())
+            ring.append((lon, lat))
+    return flaeche
+
+
+def lade_kachel(adresse):
+    for versuch in range(4):
+        try:
+            with urllib.request.urlopen(adresse, timeout=30) as antwort:
+                bild = Image.open(io.BytesIO(antwort.read())).convert("RGB")
+            p = np.asarray(bild, dtype=np.float32)
+            if p.shape != (wege.KACHEL, wege.KACHEL, 3):
+                raise ValueError("Unerwartete Größe")
+            return p[..., 0] * 256 + p[..., 1] + p[..., 2] / 256 - 32768
+        except (OSError, ValueError):
+            if versuch == 3:
+                raise
+            time.sleep(2**versuch)
+
+
+class Hoehen:
+    """Lädt Höhen und behält nur die zuletzt gebrauchten im Speicher."""
+
+    def __init__(self, lade=lade_kachel, behalte=3000):
+        self._lade, self._behalte, self._kacheln = lade, behalte, {}
+
+    def __call__(self, punkte):
+        orte = [wege.in_kacheln(p) for p in punkte]
+        noetig = {(int(x), int(y)) for x, y in orte}
+        fehlt = [k for k in noetig if k not in self._kacheln]
+        with ThreadPoolExecutor(8) as pool:
+            neu = pool.map(lambda k: self._lade(HOEHEN.format(z=wege.ZOOM, x=k[0], y=k[1])), fehlt)
+            self._kacheln.update(zip(fehlt, neu))
+        werte = [wege.hoehe_in(self._kacheln[int(x), int(y)], x % 1, y % 1) for x, y in orte]
+        while len(self._kacheln) > self._behalte:
+            del self._kacheln[next(iter(self._kacheln))]
+        return werte
+
+
+def baue_wege(datei, hoehen, zahlen):
+    routen = lies_routen(datei)
+    zahlen["routen"] = len(routen)
+    alle_wege = lies_wege(datei, {w for _, ws in routen.values() for w in ws})
+    punkte = lies_punkte(datei, {n for ns, _ in alle_wege.values() for n in ns})
+    for nr, (name, ids) in sorted(routen.items()):
+        if any(w not in alle_wege or any(n not in punkte for n in alle_wege[w][0]) for w in ids):
+            zahlen["unvollstaendig"] += 1  # meist jenseits der Grenze
+            continue
+        linie = wege.verbinde([alle_wege[w][0] for w in ids])
+        if linie is None:
+            zahlen["luecke_oder_abzweig"] += 1
+            continue
+        weg = [punkte[n] for n in linie]
+        meter = wege.laenge(weg)
+        if not KUERZESTER_M <= meter <= LAENGSTER_M:
+            zahlen["zu_kurz_oder_lang"] += 1
+            continue
+        sac, offen = wege.schwierigkeit(
+            [(alle_wege[w][1], wege.laenge([punkte[n] for n in alle_wege[w][0]])) for w in ids]
+        )
+        # Auf 5 Stellen gerundet wie im Text, damit die App dasselbe berechnet.
+        hoch = hoehen(wege.abtasten([(round(a, 5), round(b, 5)) for a, b in weg]))
+        auf, ab = wege.hoehenmeter(hoch)
+        zahlen["fertig"] += 1
+        yield {
+            "id": nr,
+            "name": name[:120],
+            "m": round(meter),
+            "up": round(auf),
+            "down": round(ab),
+            "loop": linie[0] == linie[-1],
+            "sac": sac,
+            "open": round(offen),
+            "path": wege.kodiere(weg),
+        }, weg
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--osm", required=True)
+    p.add_argument("--grenzen", required=True, type=pathlib.Path)
+    p.add_argument("--ziel", required=True, type=pathlib.Path)
+    a = p.parse_args()
+    a.ziel.mkdir(parents=True, exist_ok=True)
+    grenzen = {k: lies_grenze((a.grenzen / f"{n}.poly").read_text()) for k, n in LAENDER.items()}
+    for g in grenzen.values():
+        shapely.prepare(g)
+    stand = osmium.io.Reader(a.osm).header().get("osmosis_replication_timestamp") or ""
+    stand = stand[:10] or datetime.date.today().isoformat()
+    zahlen, pakete = Counter(), {k: [] for k in LAENDER}
+    for eintrag, weg in baue_wege(a.osm, Hoehen(), zahlen):
+        linie = shapely.LineString([(lon, lat) for lat, lon in weg])
+        for k, g in grenzen.items():
+            if g.intersects(linie):
+                pakete[k].append(eintrag)
+    uebersicht = {}
+    for k, eintraege in pakete.items():
+        inhalt = {"version": 1, "date": stand, "license": "ODbL 1.0, © OpenStreetMap contributors", "trails": eintraege}
+        roh = json.dumps(inhalt, ensure_ascii=False, separators=(",", ":")).encode()
+        gepackt = gzip.compress(roh, 9, mtime=0)
+        (a.ziel / f"{k}.json.gz").write_bytes(gepackt)
+        uebersicht[k] = {"trails": len(eintraege), "bytes": len(gepackt)}
+    index = {"version": 1, "date": stand, "regions": uebersicht}
+    (a.ziel / "index.json").write_text(json.dumps(index, indent=1) + "\n")
+    print(json.dumps({"zahlen": zahlen, **index}, indent=1))
+    # Lieber beim alten Stand bleiben, als leere Pakete zu veröffentlichen.
+    leer = [k for k, u in uebersicht.items() if u["trails"] == 0]
+    if leer:
+        raise SystemExit(f"Keine Wege in: {', '.join(leer)}")
+
+
+if __name__ == "__main__":
+    main()

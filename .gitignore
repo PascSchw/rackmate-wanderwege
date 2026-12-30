@@ -1,0 +1,6 @@
+venv/
+osm/
+grenzen/
+pakete/
+__pycache__/
+.pytest_cache/

@@ -1,0 +1,5 @@
+numpy==2.5.3
+osmium==4.4.0
+pillow==13.0.0
+pytest==9.1.1
+shapely==2.2.0
