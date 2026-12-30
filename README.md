@@ -15,10 +15,12 @@ Wege von 1 bis 50 km Länge mit Namen, ohne Lücken und ohne Abzweige. Pro Weg:
 | `id` | Nummer der Relation in OpenStreetMap |
 | `name` | Name des Wegs |
 | `m` | Länge in Metern |
-| `up`, `down` | Meter bergauf und bergab in der eingetragenen Richtung |
+| `up`, `down` | Meter bergauf und bergab. Wege, die kein Rundweg sind, beginnen immer so, dass es mehr bergauf geht |
 | `loop` | Rundweg |
 | `sac` | Schwerste Stelle: 1 bis 6 wie `sac_scale` (T1 bis T6), 7 = Klettersteig, `null` = nicht eingetragen |
 | `open` | Meter auf Pfaden ohne eingetragene Schwierigkeit |
+| `h` | Höhe des Starts über dem Meer |
+| `prof` | Höhenprofil: alle 50 m die Höhe über dem Start in Dezimetern |
 | `path` | Verlauf als „Encoded Polyline“ mit 5 Nachkommastellen |
 
 Die Angaben können falsch oder veraltet sein. Vor Ort gelten die Schilder und Sperrungen.

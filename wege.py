@@ -10,6 +10,7 @@ from collections import defaultdict
 
 SCHRITT_M = 50
 SCHWELLE_M = 5
+GLAETTEN = 2
 ZOOM = 12
 KACHEL = 256
 
@@ -119,6 +120,18 @@ def hoehe_in(kachel, x, y):
     oben_ = kachel[oben][links] * (1 - fx) + kachel[oben][links + 1] * fx
     unten = kachel[oben + 1][links] * (1 - fx) + kachel[oben + 1][links + 1] * fx
     return float(oben_ * (1 - fy) + unten * fy)
+
+
+def glaette(hoehen, nachbarn=GLAETTEN):
+    """Mittelt über die Nachbarwerte, an den Enden über entsprechend weniger.
+
+    Am Hang springt die grobe Höhenkarte, auch wenn der Weg flach ist."""
+    ergebnis = []
+    for i in range(len(hoehen)):
+        n = min(nachbarn, i, len(hoehen) - 1 - i)
+        teil = hoehen[i - n : i + n + 1]
+        ergebnis.append(sum(teil) / len(teil))
+    return ergebnis
 
 
 def hoehenmeter(hoehen, schwelle=SCHWELLE_M):

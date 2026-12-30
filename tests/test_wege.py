@@ -41,6 +41,11 @@ def test_hoehenmeter_ohne_kleine_schwankungen():
     assert wege.hoehenmeter([100, 110, 107, 120, 100]) == (20, 20)
 
 
+def test_glaetten_behaelt_start_und_ziel():
+    assert wege.glaette([0, 10, 0, 10, 0, 30]) == [0, 10 / 3, 4, 10, 40 / 3, 30]
+    assert wege.glaette([7]) == [7]
+
+
 def test_text_wie_im_beispiel_von_google():
     assert wege.kodiere([(38.5, -120.2), (40.7, -120.95), (43.252, -126.453)]) == "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
 
@@ -77,6 +82,20 @@ def test_ganzer_ablauf(tmp_path):
     zahlen = baue.Counter()
     [(weg, _)] = baue.baue_wege(str(datei), lambda ps: [100.0] * (len(ps) - 1) + [150.0], zahlen)
     assert weg["name"] == "Runde" and weg["loop"] and weg["sac"] == 3
-    assert (weg["up"], weg["down"]) == (50, 0)
+    assert (weg["up"], weg["down"], weg["h"]) == (50, 0, 100)
+    assert weg["prof"].count(" ") == weg["m"] // 50
     assert 2800 < weg["m"] < 3200 and 700 < weg["open"] < 730
     assert zahlen["unvollstaendig"] == 1
+
+
+def test_beginnt_bergauf_wenn_kein_rundweg(tmp_path):
+    datei = tmp_path / "x.osm"
+    datei.write_text(OSM.replace('<member type="way" ref="12" role=""/>', ""))
+    berg = lambda ps: [1000 - (p[0] - 50) * 10000 for p in ps]
+    [(weg, punkte)] = baue.baue_wege(str(datei), berg, baue.Counter())
+    assert not weg["loop"] and weg["up"] > 90 and weg["down"] == 0
+    assert punkte[0] == (50.01, 8.01)
+
+
+def test_umriss():
+    assert baue.umriss(baue.shapely.box(8, 50, 9, 51)) == [wege.kodiere([(50, 9), (51, 9), (51, 8), (50, 8), (50, 9)])]

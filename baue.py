@@ -79,6 +79,13 @@ def lies_grenze(text):
     return flaeche
 
 
+def umriss(flaeche):
+    """Grob vereinfacht. Damit schlägt die App ein Bundesland vor, ohne den
+    Standort zu verschicken."""
+    teile = shapely.get_parts(flaeche.simplify(0.02))
+    return [wege.kodiere([(lat, lon) for lon, lat in t.exterior.coords]) for t in teile if t.area > 0.01]
+
+
 def lade_kachel(adresse):
     for versuch in range(4):
         try:
@@ -135,8 +142,16 @@ def baue_wege(datei, hoehen, zahlen):
             [(alle_wege[w][1], wege.laenge([punkte[n] for n in alle_wege[w][0]])) for w in ids]
         )
         # Auf 5 Stellen gerundet wie im Text, damit die App dasselbe berechnet.
-        hoch = hoehen(wege.abtasten([(round(a, 5), round(b, 5)) for a, b in weg]))
+        weg = [(round(a, 5), round(b, 5)) for a, b in weg]
+        rund = linie[0] == linie[-1]
+        hoch = wege.glaette(hoehen(wege.abtasten(weg)))
         auf, ab = wege.hoehenmeter(hoch)
+        if ab > auf and not rund:
+            # Die Richtung in OpenStreetMap ist meist Zufall. Bergauf zu starten
+            # ist der Normalfall, und die Höhenmeter sind sonst irreführend.
+            weg.reverse()
+            hoch = wege.glaette(hoehen(wege.abtasten(weg)))
+            auf, ab = wege.hoehenmeter(hoch)
         zahlen["fertig"] += 1
         yield {
             "id": nr,
@@ -144,9 +159,12 @@ def baue_wege(datei, hoehen, zahlen):
             "m": round(meter),
             "up": round(auf),
             "down": round(ab),
-            "loop": linie[0] == linie[-1],
+            "loop": rund,
             "sac": sac,
             "open": round(offen),
+            "h": round(hoch[0], 1),
+            # Wie `RunProfile` in der App: alle 50 m, Dezimeter über dem Start.
+            "prof": " ".join(str(round((h - hoch[0]) * 10)) for h in hoch[:-1]),
             "path": wege.kodiere(weg),
         }, weg
 
@@ -175,10 +193,10 @@ def main():
         roh = json.dumps(inhalt, ensure_ascii=False, separators=(",", ":")).encode()
         gepackt = gzip.compress(roh, 9, mtime=0)
         (a.ziel / f"{k}.json.gz").write_bytes(gepackt)
-        uebersicht[k] = {"trails": len(eintraege), "bytes": len(gepackt)}
+        uebersicht[k] = {"trails": len(eintraege), "bytes": len(gepackt), "outline": umriss(grenzen[k])}
     index = {"version": 1, "date": stand, "regions": uebersicht}
     (a.ziel / "index.json").write_text(json.dumps(index, indent=1) + "\n")
-    print(json.dumps({"zahlen": zahlen, **index}, indent=1))
+    print(json.dumps({"zahlen": zahlen, "wege": {k: (u["trails"], u["bytes"]) for k, u in uebersicht.items()}}, indent=1))
     # Lieber beim alten Stand bleiben, als leere Pakete zu veröffentlichen.
     leer = [k for k, u in uebersicht.items() if u["trails"] == 0]
     if leer:
