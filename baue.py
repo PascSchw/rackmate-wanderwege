@@ -12,6 +12,7 @@ import io
 import json
 import math
 import pathlib
+import resource
 import time
 import urllib.request
 from collections import Counter
@@ -185,7 +186,8 @@ def baue_wege(dateien, hoehen, zahlen):
             auf, ab = wege.hoehenmeter(hoch)
         zahlen["fertig"] += 1
         if zahlen["fertig"] % 5000 == 0:
-            print(f"{zahlen['fertig']} Wege fertig", flush=True)
+            gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2
+            print(f"{datetime.datetime.now():%H:%M} {zahlen['fertig']} Wege fertig, {gb:.1f} GB Speicher", flush=True)
         yield {
             "id": nr,
             "name": name[:120],
