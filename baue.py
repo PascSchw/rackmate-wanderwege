@@ -6,6 +6,7 @@ Alle Auszüge werden zusammen gelesen, damit Wege über die Landesgrenze ganz si
 """
 
 import argparse
+import array
 import datetime
 import gzip
 import io
@@ -13,6 +14,7 @@ import json
 import math
 import pathlib
 import resource
+import sys
 import time
 import urllib.request
 from collections import Counter
@@ -32,6 +34,12 @@ KUERZESTER_M, LAENGSTER_M = 1000, 50000
 # Diese Teile gehören nicht zum eigentlichen Weg.
 NEBENWEGE = {"alternative", "alternate", "excursion", "approach", "connection", "link", "shortcut", "detour"}
 HOEHEN = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+
+
+def melde(text):
+    """Mit Uhrzeit und Speicher, damit man im Protokoll sieht, was lange dauert."""
+    gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2
+    print(f"{datetime.datetime.now():%H:%M:%S} {text} (höchstens {gb:.1f} GB Speicher)", flush=True)
 
 
 def lies(dateien, art, *filter):
@@ -68,17 +76,40 @@ def lies_routen(dateien):
 def lies_wege(dateien, ids):
     ergebnis = {}
     for w in lies(dateien, osmium.osm.WAY, IdFilter(ids)):
-        tags = {k.k: k.v for k in w.tags if k.k in ("highway", "sac_scale") or k.k.startswith("via_ferrata_scale")}
-        ergebnis[w.id] = ([n.ref for n in w.nodes], tags)
+        tags = {sys.intern(k.k): sys.intern(k.v) for k in w.tags if k.k in ("highway", "sac_scale") or k.k.startswith("via_ferrata_scale")}
+        ergebnis[w.id] = (np.array([n.ref for n in w.nodes], dtype=np.int64), tags)
     return ergebnis
 
 
-def lies_punkte(dateien, ids):
-    return {
-        n.id: (n.location.lat, n.location.lon)
-        for n in lies(dateien, osmium.osm.NODE, IdFilter(ids))
-        if n.location.valid()
-    }
+class Punkte:
+    """Lage aller gebrauchten Knoten, sortiert in Feldern.
+
+    Für vier Länder sind es viele Millionen. Als `dict` bräuchten sie etwa
+    zehnmal so viel Speicher.
+    """
+
+    def __init__(self, dateien, alle_wege):
+        ids = np.unique(np.concatenate([np.empty(0, np.int64), *(ns for ns, _ in alle_wege.values())]))
+        nummern, lat, lon = array.array("q"), array.array("d"), array.array("d")
+        for n in lies(dateien, osmium.osm.NODE, IdFilter(map(int, ids))):
+            if n.location.valid():
+                nummern.append(n.id)
+                lat.append(n.location.lat)
+                lon.append(n.location.lon)
+        # An den Landesgrenzen steht ein Knoten in mehreren Auszügen.
+        self._ids, stellen = np.unique(np.frombuffer(nummern, np.int64), return_index=True)
+        self._lat, self._lon = np.frombuffer(lat)[stellen], np.frombuffer(lon)[stellen]
+
+    def __len__(self):
+        return len(self._ids)
+
+    def nimm(self, ids):
+        """Die bekannten dieser Knoten als `{Nummer: (lat, lon)}`."""
+        if not len(ids) or not len(self):
+            return {}
+        i = np.minimum(np.searchsorted(self._ids, ids), len(self) - 1)
+        i = i[self._ids[i] == ids]
+        return dict(zip(self._ids[i].tolist(), zip(self._lat[i].tolist(), self._lon[i].tolist())))
 
 
 def lies_grenzen(dateien):
@@ -90,10 +121,13 @@ def lies_grenzen(dateien):
         if r.tags.get("admin_level") in ("4", "6") and r.tags.get("ISO3166-2") in teile:
             linien[teile[r.tags["ISO3166-2"]]].update(m.ref for m in r.members if m.type == "w")
     alle_wege = lies_wege(dateien, set().union(*linien.values()))
-    punkte = lies_punkte(dateien, {n for ns, _ in alle_wege.values() for n in ns})
+    alle_punkte = Punkte(dateien, alle_wege)
     ergebnis = {}
     for k, ids in linien.items():
-        stuecke = [[punkte[n][::-1] for n in alle_wege[w][0] if n in punkte] for w in ids if w in alle_wege]
+        stuecke = []
+        for w in ids & alle_wege.keys():
+            punkte = alle_punkte.nimm(alle_wege[w][0])
+            stuecke.append([punkte[n][::-1] for n in alle_wege[w][0].tolist() if n in punkte])
         flaechen = shapely.polygonize([shapely.LineString(s) for s in stuecke if len(s) > 1])
         g = ergebnis[k] = shapely.union_all(shapely.get_parts(flaechen))
         km2 = 0 if g.is_empty else g.area * 111.3**2 * math.cos(math.radians(g.centroid.y))
@@ -149,19 +183,24 @@ def baue_wege(dateien, hoehen, zahlen):
     routen = lies_routen(dateien)
     zahlen["routen"] = len(routen)
     alle_wege = lies_wege(dateien, {w for _, ws in routen.values() for w in ws})
-    punkte = lies_punkte(dateien, {n for ns, _ in alle_wege.values() for n in ns})
+    alle_punkte = Punkte(dateien, alle_wege)
+    melde(f"{len(routen)} Routen, {len(alle_wege)} Teilstücke, {len(alle_punkte)} Punkte gelesen")
 
     def gegend(eintrag):
         # Benachbarte Wege nacheinander, sonst lädt jede Höhenkachel mehrmals.
         nr, (_, ids) = eintrag
-        lat, lon = next((punkte[n] for w in ids if w in alle_wege for n in alle_wege[w][0] if n in punkte), (0, 0))
+        anfang = next((alle_wege[w][0][:1] for w in ids if w in alle_wege), [])
+        lat, lon = next(iter(alle_punkte.nimm(anfang).values()), (0, 0))
         return int(lat * 4), int(lon * 4), nr
 
     for nr, (name, ids) in sorted(routen.items(), key=gegend):
-        if any(w not in alle_wege or any(n not in punkte for n in alle_wege[w][0]) for w in ids):
+        teile = [(alle_wege[w][0].tolist(), alle_wege[w][1]) for w in ids if w in alle_wege]
+        knoten = {n for ns, _ in teile for n in ns}
+        punkte = alle_punkte.nimm(np.fromiter(knoten, np.int64, len(knoten)))
+        if len(teile) < len(ids) or len(punkte) < len(knoten):
             zahlen["unvollstaendig"] += 1  # meist jenseits der Grenze
             continue
-        linie = wege.verbinde([alle_wege[w][0] for w in ids])
+        linie = wege.verbinde([ns for ns, _ in teile])
         if linie is None:
             zahlen["luecke_oder_abzweig"] += 1
             continue
@@ -171,7 +210,7 @@ def baue_wege(dateien, hoehen, zahlen):
             zahlen["zu_kurz_oder_lang"] += 1
             continue
         sac, offen = wege.schwierigkeit(
-            [(alle_wege[w][1], wege.laenge([punkte[n] for n in alle_wege[w][0]])) for w in ids]
+            [(tags, wege.laenge([punkte[n] for n in ns])) for ns, tags in teile]
         )
         # Auf 5 Stellen gerundet wie im Text, damit die App dasselbe berechnet.
         weg = [(round(a, 5), round(b, 5)) for a, b in weg]
@@ -186,8 +225,7 @@ def baue_wege(dateien, hoehen, zahlen):
             auf, ab = wege.hoehenmeter(hoch)
         zahlen["fertig"] += 1
         if zahlen["fertig"] % 5000 == 0:
-            gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2
-            print(f"{datetime.datetime.now():%H:%M} {zahlen['fertig']} Wege fertig, {gb:.1f} GB Speicher", flush=True)
+            melde(f"{zahlen['fertig']} Wege fertig")
         yield {
             "id": nr,
             "name": name[:120],
@@ -217,6 +255,7 @@ def main():
     # Der älteste Auszug zählt.
     stand = min((osmium.io.Reader(o).header().get("osmosis_replication_timestamp") or heute)[:10] for o in a.osm)
     zahlen, pakete = Counter(), {k: [] for k in REGIONEN}
+    melde("Grenzen fertig")
     for eintrag, weg in baue_wege(a.osm, Hoehen(), zahlen):
         linie = shapely.LineString([(lon, lat) for lat, lon in weg])
         for k, g in grenzen.items():
