@@ -74,11 +74,11 @@ def land(nr, iso, lat, lon, seite):
 
 def schreibe(datei, laender):
     datei.write_text('<osm version="0.6">' + "".join("".join(t) for t in zip(*laender)) + "</osm>")
-    return str(datei)
+    return [str(datei)]
 
 
 def test_grenzen_mit_berlin_in_brandenburg(tmp_path, monkeypatch):
-    monkeypatch.setattr(baue, "LAENDER", {"bb": ["DE-BB", "DE-BE"], "he": ["DE-HE"]})
+    monkeypatch.setattr(baue, "REGIONEN", {"bb": ["DE-BB", "DE-BE"], "he": ["DE-HE"]})
     datei = schreibe(tmp_path / "g.osm", [land(100, "DE-BB", 50, 8, 1), land(200, "DE-BE", 50.4, 8.4, 0.1), land(300, "DE-HE", 52, 8, 1)])
     g = baue.lies_grenzen(datei)
     assert round(g["bb"].area, 6) == 1 and g["bb"].contains(baue.shapely.Point(8.45, 50.45))
@@ -86,7 +86,7 @@ def test_grenzen_mit_berlin_in_brandenburg(tmp_path, monkeypatch):
 
 
 def test_unvollstaendige_grenze_bricht_ab(tmp_path, monkeypatch):
-    monkeypatch.setattr(baue, "LAENDER", {"he": ["DE-HE"]})
+    monkeypatch.setattr(baue, "REGIONEN", {"he": ["DE-HE"]})
     datei = schreibe(tmp_path / "g.osm", [land(300, "DE-HE", 52, 8, 1)])
     text = (tmp_path / "g.osm").read_text().replace('<member type="way" ref="301" role="outer"/>', "")
     (tmp_path / "g.osm").write_text(text)
@@ -111,7 +111,7 @@ def test_ganzer_ablauf(tmp_path):
     datei = tmp_path / "x.osm"
     datei.write_text(OSM)
     zahlen = baue.Counter()
-    [(weg, _)] = baue.baue_wege(str(datei), lambda ps: [100.0] * (len(ps) - 1) + [150.0], zahlen)
+    [(weg, _)] = baue.baue_wege([str(datei)], lambda ps: [100.0] * (len(ps) - 1) + [150.0], zahlen)
     assert weg["name"] == "Runde" and weg["loop"] and weg["sac"] == 3
     assert (weg["up"], weg["down"], weg["h"]) == (50, 0, 100)
     assert weg["prof"].count(" ") == weg["m"] // 50
@@ -123,10 +123,29 @@ def test_beginnt_bergauf_wenn_kein_rundweg(tmp_path):
     datei = tmp_path / "x.osm"
     datei.write_text(OSM.replace('<member type="way" ref="12" role=""/>', ""))
     berg = lambda ps: [1000 - (p[0] - 50) * 10000 for p in ps]
-    [(weg, punkte)] = baue.baue_wege(str(datei), berg, baue.Counter())
+    [(weg, punkte)] = baue.baue_wege([str(datei)], berg, baue.Counter())
     assert not weg["loop"] and weg["up"] > 90 and weg["down"] == 0
     assert punkte[0] == (50.01, 8.01)
 
 
 def test_umriss():
     assert baue.umriss(baue.shapely.box(8, 50, 9, 51)) == [wege.kodiere([(50, 9), (51, 9), (51, 8), (50, 8), (50, 9)])]
+
+
+def test_weg_ueber_die_landesgrenze(tmp_path):
+    """Jeder Auszug kennt nur ein Stück, zusammen ist der Weg ganz."""
+    zeilen = OSM.splitlines()
+    dateien = []
+    for name, fehlt in (("a", 'way id="11"'), ("b", 'way id="12"')):
+        (tmp_path / f"{name}.osm").write_text("\n".join(z for z in zeilen if fehlt not in z))
+        dateien.append(str(tmp_path / f"{name}.osm"))
+    flach = lambda ps: [100.0] * len(ps)
+    assert not [w for w, _ in baue.baue_wege(dateien[:1], flach, baue.Counter())]
+    assert [w["name"] for w, _ in baue.baue_wege(dateien, flach, baue.Counter())] == ["Runde"]
+
+
+def test_name_aus_nummer_start_und_ziel():
+    assert baue.benenne({"name": " Runde ", "ref": "7"}) == "Runde"
+    assert baue.benenne({"ref": "601", "from": "Pecol", "to": "Belvedere"}) == "601: Pecol – Belvedere"
+    assert baue.benenne({"ref": "601", "from": "Pecol"}) == "601"
+    assert baue.benenne({}) == ""

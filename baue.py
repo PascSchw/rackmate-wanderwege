@@ -1,6 +1,8 @@
-"""Baut aus einem OpenStreetMap-Auszug je Bundesland ein Paket mit Wanderwegen.
+"""Baut aus OpenStreetMap-Auszügen je Region ein Paket mit Wanderwegen.
 
-    python baue.py --osm deutschland.osm.pbf --ziel pakete/
+    python baue.py --osm germany.osm.pbf austria.osm.pbf --ziel pakete/
+
+Alle Auszüge werden zusammen gelesen, damit Wege über die Landesgrenze ganz sind.
 """
 
 import argparse
@@ -8,6 +10,7 @@ import datetime
 import gzip
 import io
 import json
+import math
 import pathlib
 import time
 import urllib.request
@@ -21,22 +24,38 @@ from osmium.filter import IdFilter, TagFilter
 from PIL import Image
 
 import wege
-from laender import LAENDER
+from regionen import REGIONEN
 
-KLEINSTES_LAND = 0.08  # Quadratgrad, Hamburg hat knapp 0,1
+KLEINSTE_REGION_KM2 = 30
 KUERZESTER_M, LAENGSTER_M = 1000, 50000
 # Diese Teile gehören nicht zum eigentlichen Weg.
 NEBENWEGE = {"alternative", "alternate", "excursion", "approach", "connection", "link", "shortcut", "detour"}
 HOEHEN = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 
 
-def lies_routen(datei):
+def lies(dateien, art, *filter):
+    for datei in dateien:
+        leser = osmium.FileProcessor(datei, art)
+        for f in filter:
+            leser = leser.with_filter(f)
+        yield from leser
+
+
+def benenne(t):
+    """Name, sonst Nummer mit Start und Ziel (in Italien üblich)."""
+    name = (t.get("name") or "").strip()
+    nummer = (t.get("ref") or "").strip()
+    von, nach = (t.get("from") or "").strip(), (t.get("to") or "").strip()
+    if name or not (nummer and von and nach):
+        return name or nummer
+    return f"{nummer}: {von} – {nach}"
+
+
+def lies_routen(dateien):
     routen = {}
-    for r in osmium.FileProcessor(datei, osmium.osm.RELATION).with_filter(
-        TagFilter(("route", "hiking"), ("route", "foot"))
-    ):
+    for r in lies(dateien, osmium.osm.RELATION, TagFilter(("route", "hiking"), ("route", "foot"))):
         t = r.tags
-        name = (t.get("name") or t.get("ref") or "").strip()
+        name = benenne(t)
         if t.get("type") != "route" or not name or t.get("state") in ("proposed", "disused"):
             continue
         ways = [m.ref for m in r.members if m.type == "w" and m.role not in NEBENWEGE]
@@ -45,44 +64,47 @@ def lies_routen(datei):
     return routen
 
 
-def lies_wege(datei, ids):
+def lies_wege(dateien, ids):
     ergebnis = {}
-    for w in osmium.FileProcessor(datei, osmium.osm.WAY).with_filter(IdFilter(ids)):
+    for w in lies(dateien, osmium.osm.WAY, IdFilter(ids)):
         tags = {k.k: k.v for k in w.tags if k.k in ("highway", "sac_scale") or k.k.startswith("via_ferrata_scale")}
         ergebnis[w.id] = ([n.ref for n in w.nodes], tags)
     return ergebnis
 
 
-def lies_punkte(datei, ids):
+def lies_punkte(dateien, ids):
     return {
         n.id: (n.location.lat, n.location.lon)
-        for n in osmium.FileProcessor(datei, osmium.osm.NODE).with_filter(IdFilter(ids))
+        for n in lies(dateien, osmium.osm.NODE, IdFilter(ids))
         if n.location.valid()
     }
 
 
-def lies_grenzen(datei):
-    """Setzt die Bundesländer aus ihren Grenzlinien in OpenStreetMap zusammen."""
-    teile = {iso: k for k, isos in LAENDER.items() for iso in isos}
-    linien = {k: [] for k in LAENDER}
-    for r in osmium.FileProcessor(datei, osmium.osm.RELATION).with_filter(TagFilter(("boundary", "administrative"))):
-        if r.tags.get("admin_level") == "4" and r.tags.get("ISO3166-2") in teile:
-            linien[teile[r.tags["ISO3166-2"]]] += [m.ref for m in r.members if m.type == "w"]
-    alle_wege = lies_wege(datei, {w for ids in linien.values() for w in ids})
-    punkte = lies_punkte(datei, {n for ns, _ in alle_wege.values() for n in ns})
+def lies_grenzen(dateien):
+    """Setzt die Regionen aus ihren Grenzlinien in OpenStreetMap zusammen."""
+    teile = {iso: k for k, isos in REGIONEN.items() for iso in isos}
+    linien = {k: set() for k in REGIONEN}
+    for r in lies(dateien, osmium.osm.RELATION, TagFilter(("boundary", "administrative"))):
+        # Ebene 6 sind Südtirol und Trentino.
+        if r.tags.get("admin_level") in ("4", "6") and r.tags.get("ISO3166-2") in teile:
+            linien[teile[r.tags["ISO3166-2"]]].update(m.ref for m in r.members if m.type == "w")
+    alle_wege = lies_wege(dateien, set().union(*linien.values()))
+    punkte = lies_punkte(dateien, {n for ns, _ in alle_wege.values() for n in ns})
     ergebnis = {}
     for k, ids in linien.items():
-        stuecke = [[punkte[n][::-1] for n in alle_wege[w][0] if n in punkte] for w in set(ids) if w in alle_wege]
+        stuecke = [[punkte[n][::-1] for n in alle_wege[w][0] if n in punkte] for w in ids if w in alle_wege]
         flaechen = shapely.polygonize([shapely.LineString(s) for s in stuecke if len(s) > 1])
-        ergebnis[k] = shapely.union_all(shapely.get_parts(flaechen))
+        g = ergebnis[k] = shapely.union_all(shapely.get_parts(flaechen))
+        km2 = 0 if g.is_empty else g.area * 111.3**2 * math.cos(math.radians(g.centroid.y))
+        print(f"Grenze {k}: {km2:.0f} km², {len(ids) - len(stuecke)} Stücke fehlen")
         # Fehlt ein Stück der Grenze, bleiben höchstens Inseln übrig.
-        if ergebnis[k].area < KLEINSTES_LAND:
+        if km2 < KLEINSTE_REGION_KM2:
             raise SystemExit(f"Grenze unvollständig: {k}")
     return ergebnis
 
 
 def umriss(flaeche):
-    """Grob vereinfacht. Damit schlägt die App ein Bundesland vor, ohne den
+    """Grob vereinfacht. Damit schlägt die App eine Region vor, ohne den
     Standort zu verschicken."""
     teile = shapely.get_parts(flaeche.simplify(0.02))
     return [wege.kodiere([(lat, lon) for lon, lat in t.exterior.coords]) for t in teile if t.area > 0.01]
@@ -122,11 +144,11 @@ class Hoehen:
         return werte
 
 
-def baue_wege(datei, hoehen, zahlen):
-    routen = lies_routen(datei)
+def baue_wege(dateien, hoehen, zahlen):
+    routen = lies_routen(dateien)
     zahlen["routen"] = len(routen)
-    alle_wege = lies_wege(datei, {w for _, ws in routen.values() for w in ws})
-    punkte = lies_punkte(datei, {n for ns, _ in alle_wege.values() for n in ns})
+    alle_wege = lies_wege(dateien, {w for _, ws in routen.values() for w in ws})
+    punkte = lies_punkte(dateien, {n for ns, _ in alle_wege.values() for n in ns})
     for nr, (name, ids) in sorted(routen.items()):
         if any(w not in alle_wege or any(n not in punkte for n in alle_wege[w][0]) for w in ids):
             zahlen["unvollstaendig"] += 1  # meist jenseits der Grenze
@@ -173,16 +195,17 @@ def baue_wege(datei, hoehen, zahlen):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--osm", required=True)
+    p.add_argument("--osm", required=True, nargs="+")
     p.add_argument("--ziel", required=True, type=pathlib.Path)
     a = p.parse_args()
     a.ziel.mkdir(parents=True, exist_ok=True)
     grenzen = lies_grenzen(a.osm)
     for g in grenzen.values():
         shapely.prepare(g)
-    stand = osmium.io.Reader(a.osm).header().get("osmosis_replication_timestamp") or ""
-    stand = stand[:10] or datetime.date.today().isoformat()
-    zahlen, pakete = Counter(), {k: [] for k in LAENDER}
+    heute = datetime.date.today().isoformat()
+    # Der älteste Auszug zählt.
+    stand = min((osmium.io.Reader(o).header().get("osmosis_replication_timestamp") or heute)[:10] for o in a.osm)
+    zahlen, pakete = Counter(), {k: [] for k in REGIONEN}
     for eintrag, weg in baue_wege(a.osm, Hoehen(), zahlen):
         linie = shapely.LineString([(lon, lat) for lat, lon in weg])
         for k, g in grenzen.items():
