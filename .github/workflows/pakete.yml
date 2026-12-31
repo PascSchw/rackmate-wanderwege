@@ -27,7 +27,7 @@ jobs:
           venv/bin/python -m pytest -q
       - name: Karten laden
         run: |
-          hole() { curl -fsSL --connect-timeout 20 --retry 8 --retry-all-errors --retry-max-time 1200 "$@"; }
+          hole() { curl -fsSL --connect-timeout 20 --retry 8 --retry-all-errors --retry-max-time 300 "$@"; }
           for land in germany austria switzerland italy; do
             datei=$land-latest.osm.pbf
             geofabrik=https://download.geofabrik.de/europe/$datei

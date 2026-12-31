@@ -96,7 +96,7 @@ def lies_grenzen(dateien):
         flaechen = shapely.polygonize([shapely.LineString(s) for s in stuecke if len(s) > 1])
         g = ergebnis[k] = shapely.union_all(shapely.get_parts(flaechen))
         km2 = 0 if g.is_empty else g.area * 111.3**2 * math.cos(math.radians(g.centroid.y))
-        print(f"Grenze {k}: {km2:.0f} km², {len(ids) - len(stuecke)} Stücke fehlen")
+        print(f"Grenze {k}: {km2:.0f} km², {len(ids) - len(stuecke)} Stücke fehlen", flush=True)
         # Fehlt ein Stück der Grenze, bleiben höchstens Inseln übrig.
         if km2 < KLEINSTE_REGION_KM2:
             raise SystemExit(f"Grenze unvollständig: {k}")
@@ -149,7 +149,14 @@ def baue_wege(dateien, hoehen, zahlen):
     zahlen["routen"] = len(routen)
     alle_wege = lies_wege(dateien, {w for _, ws in routen.values() for w in ws})
     punkte = lies_punkte(dateien, {n for ns, _ in alle_wege.values() for n in ns})
-    for nr, (name, ids) in sorted(routen.items()):
+
+    def gegend(eintrag):
+        # Benachbarte Wege nacheinander, sonst lädt jede Höhenkachel mehrmals.
+        nr, (_, ids) = eintrag
+        lat, lon = next((punkte[n] for w in ids if w in alle_wege for n in alle_wege[w][0] if n in punkte), (0, 0))
+        return int(lat * 4), int(lon * 4), nr
+
+    for nr, (name, ids) in sorted(routen.items(), key=gegend):
         if any(w not in alle_wege or any(n not in punkte for n in alle_wege[w][0]) for w in ids):
             zahlen["unvollstaendig"] += 1  # meist jenseits der Grenze
             continue
@@ -177,6 +184,8 @@ def baue_wege(dateien, hoehen, zahlen):
             hoch = wege.glaette(hoehen(wege.abtasten(weg)))
             auf, ab = wege.hoehenmeter(hoch)
         zahlen["fertig"] += 1
+        if zahlen["fertig"] % 5000 == 0:
+            print(f"{zahlen['fertig']} Wege fertig", flush=True)
         yield {
             "id": nr,
             "name": name[:120],
@@ -213,6 +222,7 @@ def main():
                 pakete[k].append(eintrag)
     uebersicht = {}
     for k, eintraege in pakete.items():
+        eintraege.sort(key=lambda e: e["id"])
         inhalt = {"version": 1, "date": stand, "license": "ODbL 1.0, © OpenStreetMap contributors", "trails": eintraege}
         roh = json.dumps(inhalt, ensure_ascii=False, separators=(",", ":")).encode()
         gepackt = gzip.compress(roh, 9, mtime=0)
