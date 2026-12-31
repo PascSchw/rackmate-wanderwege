@@ -25,21 +25,33 @@ jobs:
           python3 -m venv venv
           venv/bin/pip install -q -r requirements.txt
           venv/bin/python -m pytest -q
-      - name: Karte laden
+      - name: Karten laden
         run: |
-          hole() { curl -fsSL --connect-timeout 20 --retry 8 --retry-all-errors --retry-max-time 1200 "$@"; }
-          geofabrik=https://download.geofabrik.de/europe/germany-latest.osm.pbf
-          if hole -o karte.osm.pbf "$geofabrik" && hole -o karte.md5 "$geofabrik.md5" \
-            && echo "$(cut -d' ' -f1 karte.md5)  karte.osm.pbf" | md5sum -c; then
-            echo "Quelle: Geofabrik"
-          else
-            echo "::warning::Geofabrik ist nicht erreichbar, die Karte kommt von OpenStreetMap Frankreich."
-            hole -o karte.osm.pbf https://download.openstreetmap.fr/extracts/europe/germany-latest.osm.pbf
-          fi
-          ls -lh karte.osm.pbf
+          hole() { curl -fsSL --connect-timeout 20 --retry 8 --retry-all-errors --retry-max-time 300 "$@"; }
+          for land in germany austria switzerland italy; do
+            datei=$land-latest.osm.pbf
+            geofabrik=https://download.geofabrik.de/europe/$datei
+            if hole -o $datei "$geofabrik" && hole -o karte.md5 "$geofabrik.md5" \
+              && echo "$(cut -d' ' -f1 karte.md5)  $datei" | md5sum -c; then
+              echo "Quelle für $land: Geofabrik"
+            else
+              echo "::warning::Geofabrik ist nicht erreichbar, $land kommt von OpenStreetMap Frankreich."
+              hole -o $datei https://download.openstreetmap.fr/extracts/europe/$datei
+            fi
+          done
+          ls -lh *.osm.pbf && df -h .
       - name: Pakete bauen
-        run: /usr/bin/time -v venv/bin/python baue.py --osm karte.osm.pbf --ziel pakete
+        timeout-minutes: 140
+        run: /usr/bin/time -v venv/bin/python baue.py --osm *-latest.osm.pbf --ziel pakete
+      - name: Zum Ansehen ablegen
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pakete
+          path: pakete
+          retention-days: 3
       - name: Veröffentlichen
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -49,6 +61,7 @@ jobs:
           gh release upload daten pakete/*.json.gz --clobber
           gh release upload daten pakete/index.json --clobber
       - name: Stand festhalten
+        if: github.ref == 'refs/heads/main'
         # Ohne Änderungen im Projekt schaltet GitHub den monatlichen Lauf nach 60 Tagen ab.
         run: |
           cp pakete/index.json stand.json
