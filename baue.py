@@ -166,20 +166,27 @@ class Hoehen:
     def __init__(self, lade=lade_kachel, behalte=3000):
         self._lade, self._behalte, self._kacheln = lade, behalte, {}
 
+    def bereite_vor(self, punkte):
+        """Lädt die Kacheln vieler Wege gleichzeitig, einzeln wartet man lange."""
+        self._hole({(int(x), int(y)) for x, y in map(wege.in_kacheln, punkte)})
+
+    def _hole(self, noetig):
+        fehlt = [k for k in noetig if k not in self._kacheln]
+        if fehlt:
+            with ThreadPoolExecutor(32) as pool:
+                neu = pool.map(lambda k: self._lade(HOEHEN.format(z=wege.ZOOM, x=k[0], y=k[1])), fehlt)
+                self._kacheln.update(zip(fehlt, neu))
+
     def __call__(self, punkte):
         orte = [wege.in_kacheln(p) for p in punkte]
-        noetig = {(int(x), int(y)) for x, y in orte}
-        fehlt = [k for k in noetig if k not in self._kacheln]
-        with ThreadPoolExecutor(8) as pool:
-            neu = pool.map(lambda k: self._lade(HOEHEN.format(z=wege.ZOOM, x=k[0], y=k[1])), fehlt)
-            self._kacheln.update(zip(fehlt, neu))
+        self._hole({(int(x), int(y)) for x, y in orte})
         werte = [wege.hoehe_in(self._kacheln[int(x), int(y)], x % 1, y % 1) for x, y in orte]
         while len(self._kacheln) > self._behalte:
             del self._kacheln[next(iter(self._kacheln))]
         return werte
 
 
-def baue_wege(dateien, hoehen, zahlen):
+def baue_wege(dateien, hoehen, zahlen, bereite_vor=lambda punkte: None):
     routen = lies_routen(dateien)
     zahlen["routen"] = len(routen)
     alle_wege = lies_wege(dateien, {w for _, ws in routen.values() for w in ws})
@@ -193,7 +200,19 @@ def baue_wege(dateien, hoehen, zahlen):
         lat, lon = next(iter(alle_punkte.nimm(anfang).values()), (0, 0))
         return int(lat * 4), int(lon * 4), nr
 
-    for nr, (name, ids) in sorted(routen.items(), key=gegend):
+    def raster(ids):
+        """Ein Punkt je Kästchen von etwa einem Kilometer, das der Weg berührt."""
+        ids = [alle_wege[w][0] for w in ids if w in alle_wege]
+        orte = {(round(a, 2), round(b, 2)) for a, b in alle_punkte.nimm(np.concatenate(ids)).values()} if ids else ()
+        breit = max((a for a, _ in orte), default=0) - min((a for a, _ in orte), default=0)
+        hoch = max((b for _, b in orte), default=0) - min((b for _, b in orte), default=0)
+        # Fernwege sind zu lang und werden gar nicht berechnet.
+        return orte if breit < 0.5 and hoch < 0.7 else ()
+
+    reihe = sorted(routen.items(), key=gegend)
+    for stelle, (nr, (name, ids)) in enumerate(reihe):
+        if stelle % 200 == 0:
+            bereite_vor({p for _, (_, i) in reihe[stelle : stelle + 200] for p in raster(i)})
         teile = [(alle_wege[w][0].tolist(), alle_wege[w][1]) for w in ids if w in alle_wege]
         knoten = {n for ns, _ in teile for n in ns}
         punkte = alle_punkte.nimm(np.fromiter(knoten, np.int64, len(knoten)))
@@ -254,9 +273,10 @@ def main():
     heute = datetime.date.today().isoformat()
     # Der älteste Auszug zählt.
     stand = min((osmium.io.Reader(o).header().get("osmosis_replication_timestamp") or heute)[:10] for o in a.osm)
+    hoehen = Hoehen()
     zahlen, pakete = Counter(), {k: [] for k in REGIONEN}
     melde("Grenzen fertig")
-    for eintrag, weg in baue_wege(a.osm, Hoehen(), zahlen):
+    for eintrag, weg in baue_wege(a.osm, hoehen, zahlen, hoehen.bereite_vor):
         linie = shapely.LineString([(lon, lat) for lat, lon in weg])
         for k, g in grenzen.items():
             if g.intersects(linie):

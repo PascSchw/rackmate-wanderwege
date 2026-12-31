@@ -41,7 +41,7 @@ jobs:
           done
           ls -lh *.osm.pbf && df -h .
       - name: Pakete bauen
-        timeout-minutes: 90
+        timeout-minutes: 140
         run: /usr/bin/time -v venv/bin/python baue.py --osm *-latest.osm.pbf --ziel pakete
       - name: Zum Ansehen ablegen
         if: github.ref != 'refs/heads/main'
