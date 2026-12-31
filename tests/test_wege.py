@@ -2,6 +2,8 @@ import math
 
 import pytest
 
+import numpy as np
+
 import baue
 import wege
 
@@ -149,3 +151,17 @@ def test_name_aus_nummer_start_und_ziel():
     assert baue.benenne({"ref": "601", "from": "Pecol", "to": "Belvedere"}) == "601: Pecol – Belvedere"
     assert baue.benenne({"ref": "601", "from": "Pecol"}) == "601"
     assert baue.benenne({}) == ""
+
+
+def test_kacheln_werden_vorab_und_nur_einmal_geladen():
+    geladen = []
+
+    def lade(adresse):
+        geladen.append(adresse)
+        return np.full((wege.KACHEL, wege.KACHEL), 500.0)
+
+    hoehen = baue.Hoehen(lade)
+    hoehen.bereite_vor([(47.0, 11.0), (47.001, 11.001), (48.0, 12.0)])
+    assert len(geladen) == 2
+    assert hoehen([(47.0, 11.0), (48.0, 12.0)]) == [500, 500]
+    assert len(geladen) == 2
